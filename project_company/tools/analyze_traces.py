@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from math import fsum
 from pathlib import Path
 
 
@@ -53,6 +54,7 @@ def analyze(directory):
         runs = [directory / f"run_{i}" for i in range(1, series["k"] + 1)]
 
     tools, statuses, metrics = Counter(), Counter(), Counter()
+    profits = []
     for run in runs:
         summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
         episodes = summary["episodes"]
@@ -62,7 +64,7 @@ def analyze(directory):
             metrics["calls"] += calls
             metrics["cost"] += calls * summary["profile"]["call_cost_rub"]
             metrics["tokens"] += ep["weighted_tokens"]
-            metrics["profit"] += ep["net_profit"]
+            profits.append(ep["net_profit"])
 
         traces = run / "traces.jsonl"
         if not traces.exists() and all(ep["agent_name"] == "baseline" for ep in episodes):
@@ -73,6 +75,7 @@ def analyze(directory):
                 trace = json.loads(line)
                 for day in trace["days"]:
                     count_day(day, tools, statuses, metrics, v0_prompt=trace["scenario_id"] in v0_ids)
+    metrics["profit"] = fsum(profits)
     return tools, statuses, metrics, series
 
 
