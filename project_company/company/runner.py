@@ -211,8 +211,11 @@ def run_suite(
     tag: str = "starter",
     runs: int = 1,
     no_cache: bool = False,
+    version: Optional[str] = None,
 ) -> Dict[str, Any]:
     profile = generate_company_profile(variant, team_id)
+    if version is None:
+        version = "v0" if tag.startswith("v0") else "v1"
     out: Dict[str, Any] = {}
 
     base_res: List[EpisodeResult] = []
@@ -235,7 +238,7 @@ def run_suite(
             ag_res: List[EpisodeResult] = []
             traces: Dict[str, List[Dict[str, Any]]] = {}
             for sc in scenarios:
-                ar: AgentRun = run_episode(llm, profile, sc, agent_name=tag)
+                ar: AgentRun = run_episode(llm, profile, sc, agent_name=tag, version=version)
                 ag_res.append(ar.result)
                 traces[sc.scenario_id] = ar.trace
             all_runs.append(ag_res)
@@ -276,6 +279,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--runs", type=int, default=1, help="Число независимых запусков для расчёта pass^k (при runs > 1 кэш ответов отключается)")
     p.add_argument("--no-cache", action="store_true", help="Отключить локальный файловый кэш ответов LLM")
     p.add_argument("--out", type=str, default="runs/company", help="Каталог сохранения результатов и трасс")
+    p.add_argument(
+        "--agent-version",
+        choices=["auto", "v0", "v1"],
+        default="auto",
+        help="Версия агента: auto = v0 для --tag v0*, иначе v1",
+    )
     args = p.parse_args(argv)
 
     variant = args.variant if args.variant in VARIANTS else variant_for_team(args.team)
@@ -305,6 +314,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         tag=args.tag,
         runs=args.runs,
         no_cache=args.no_cache,
+        version=None if args.agent_version == "auto" else args.agent_version,
     )
 
     if "baseline" in out:
