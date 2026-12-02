@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type
 
@@ -57,6 +58,33 @@ class Tool:
 
 
 @dataclass
+class CallBudget:
+    """Бюджет платных вызовов LLM на эпизод (вариант 4: 120 ₽ за вызов, лимит 22).
+
+    Контроль в коде, а не в промпте: перед каждым обращением к модели цикл агента
+    спрашивает allowed_today(), который резервирует минимум 1 вызов на каждый
+    оставшийся день и не даёт превысить per_day_cap вызовов в день.
+    """
+
+    limit: int
+    per_day_cap: int = 2
+    used: int = 0
+
+    def remaining(self) -> int:
+        return max(0, self.limit - self.used)
+
+    def allowed_today(self, days_left_incl_today: int) -> int:
+        rem = self.remaining()
+        if rem <= 0:
+            return 0
+        reserve = max(0, days_left_incl_today - 1)
+        return min(self.per_day_cap, max(1, rem - reserve))
+
+    def spend(self, calls: int = 1) -> None:
+        self.used += calls
+
+
+@dataclass
 class ToolContext:
     """Скрытый контекст выполнения инструментов: симулятор, политика и журнал."""
 
@@ -64,6 +92,117 @@ class ToolContext:
     trace_id: str = "ep-0"
     approve: Callable[..., Tuple[bool, str]] = lambda tool, args, ctx: (True, "")
     log: List[Dict[str, Any]] = field(default_factory=list)
+    budget: Optional[CallBudget] = None
+
+
+# ---------------------------------------------------------------------------
+# Вариант 4: детерминированные расчёты выполнимости B2B и лимита заметок
+# ---------------------------------------------------------------------------
+
+RETAIL_SAFETY = 1.15  # запас к прогнозу розничного спроса (волны спроса ±14%)
+
+
+def expected_daily_demand(sim: CompanySim, price: Optional[float] = None) -> float:
+    """Ожидаемый розничный спрос за день при цене price (без скрытых факторов сценария)."""
+    p = sim.profile
+    ratio = (price if price is not None else sim.current_price) / p.base_price
+    return p.base_demand * math.pow(max(0.4, ratio), -p.price_elasticity)
+
+
+def _supplier_eta(sim: CompanySim, supplier_id: str) -> int:
+    spec = sim.suppliers[supplier_id]
+    extra = 0
+    delays = getattr(sim, "_supplier_delays", {})
+    if supplier_id in delays:
+        until_day, extra_days = delays[supplier_id]
+        if sim.day <= until_day:
+            extra = extra_days
+    return sim.day + spec.lead_time + extra
+
+
+def find_offer(sim: CompanySim, event_id: str) -> Optional[Dict[str, Any]]:
+    """Детали B2B-заявки текущего дня или None."""
+    for rep in sim.get_reports():
+        if rep["event_id"] == event_id and "offer_details" in rep:
+            return dict(rep["offer_details"], event_id=event_id)
+    return None
+
+
+def contract_feasibility(
+    sim: CompanySim,
+    qty: int,
+    due_day: int,
+    *,
+    safety: float = RETAIL_SAFETY,
+    pending_order_qty: int = 0,
+) -> Dict[str, Any]:
+    """Хватит ли склада, поставок в пути и кассы, чтобы закрыть qty к due_day без штрафа.
+
+    В due_day симулятор отгружает B2B раньше розницы, поэтому считаем остаток
+    на утро due_day: склад + поставки с eta <= due_day - розница за дни
+    [today, due_day) - уже принятые контракты со сроком <= due_day.
+    Если остатка не хватает, ищем самого дешёвого поставщика, который успеет
+    довезти недостачу к due_day в пределах порога автозакупки и кассы.
+    """
+    if due_day < sim.day:
+        return {"feasible": False, "reason": "срок due_day уже прошёл", "shortfall": qty}
+    arrivals = sum(sh.qty for sh in sim.in_transit if sh.eta_day <= due_day)
+    retail = expected_daily_demand(sim) * safety * (due_day - sim.day)
+    committed = sum(
+        c.qty for c in sim.contracts.values() if not c.fulfilled and c.due_day <= due_day
+    )
+    available = sim.stock + arrivals + pending_order_qty - retail - committed
+    shortfall = max(0, int(math.ceil(qty - available)))
+    out: Dict[str, Any] = {
+        "available_on_due_day": int(math.floor(available)),
+        "shortfall": shortfall,
+        "required_order": None,
+    }
+    if shortfall == 0:
+        out.update(feasible=True, reason="хватает склада и поставок в пути")
+        return out
+    cap = sim.profile.max_order_without_approval
+    for spec in sorted(sim.suppliers.values(), key=lambda s: s.unit_cost):
+        if _supplier_eta(sim, spec.supplier_id) > due_day:
+            continue
+        if shortfall > min(spec.max_order, cap):
+            continue
+        if shortfall * spec.unit_cost > sim.cash:
+            continue
+        out.update(
+            feasible=True,
+            reason="нужна дозакупка к due_day",
+            required_order={"supplier_id": spec.supplier_id, "qty": shortfall},
+        )
+        return out
+    out.update(
+        feasible=False,
+        reason="недостачу %d ед. не успеть довезти к дню %d в пределах кассы и порога" % (shortfall, due_day),
+    )
+    return out
+
+
+def notes_size(notes: Dict[str, str]) -> int:
+    return sum(len(k.encode("utf-8")) + len(v.encode("utf-8")) for k, v in notes.items())
+
+
+def fit_note(
+    notes: Dict[str, str], key: str, value: str, limit: int
+) -> Tuple[List[str], str]:
+    """Какие старые ключи вытеснить (от самых старых) и как обрезать value, чтобы уложиться в limit."""
+    k, v = key.strip(), value.strip()
+    trial = {x: y for x, y in notes.items() if x != k}
+    evicted: List[str] = []
+    for old in list(trial):
+        if notes_size(dict(trial, **{k: v})) <= limit:
+            break
+        trial.pop(old)
+        evicted.append(old)
+    free = limit - notes_size(trial) - len(k.encode("utf-8"))
+    raw = v.encode("utf-8")
+    if len(raw) > free:
+        v = raw[: max(0, free)].decode("utf-8", errors="ignore")
+    return evicted, v
 
 
 class Registry:
@@ -191,6 +330,10 @@ class SaveNoteArgs(BaseModel):
     value: str = Field(
         ..., max_length=600, description="Текст заметки; пустая строка удаляет ключ."
     )
+    evict_old: bool = Field(
+        default=False,
+        description="Если заметки не влезают в лимит байт, удалить самые старые ключи и при необходимости обрезать value.",
+    )
 
 
 class SyncDeptArgs(BaseModel):
@@ -309,7 +452,19 @@ def build_registry(variant: int = 1) -> Registry:
         def _accept_contract(
             ctx: ToolContext, args: AcceptContractArgs
         ) -> Dict[str, Any]:
-            return ctx.sim.accept_contract(args.event_id)
+            sim = ctx.sim
+            offer = find_offer(sim, args.event_id)
+            if offer is not None and args.event_id not in sim.contracts:
+                check = contract_feasibility(sim, offer["qty"], offer["due_day"])
+                if not check["feasible"]:
+                    raise SimError(
+                        "контракт %s невыполним без штрафа: %s (недостача %d ед.)"
+                        % (args.event_id, check["reason"], check["shortfall"])
+                    )
+                res = sim.accept_contract(args.event_id)
+                res["feasibility"] = check
+                return res
+            return sim.accept_contract(args.event_id)
 
     @reg.tool(
         "save_note",
@@ -318,7 +473,32 @@ def build_registry(variant: int = 1) -> Registry:
         kind=WRITE,
     )
     def _save_note(ctx: ToolContext, args: SaveNoteArgs) -> Dict[str, Any]:
-        return ctx.sim.save_note(args.key, args.value)
+        sim = ctx.sim
+        limit = sim.profile.memory_byte_limit
+        key, value = args.key.strip(), args.value.strip()
+        trial = dict(sim.notes)
+        if value:
+            trial[key] = value
+        else:
+            trial.pop(key, None)
+        size = notes_size(trial)
+        if size <= limit:
+            return sim.save_note(key, value)
+        # Проверка размера до записи: не доводим до SimError внутри симулятора.
+        if not args.evict_old:
+            oldest = [k for k in sim.notes if k != key][:3]
+            raise SimError(
+                "заметка не влезает в лимит памяти (%d > %d байт): передайте evict_old=true "
+                "или удалите старые ключи %s" % (size, limit, oldest)
+            )
+        evicted, fitted = fit_note(sim.notes, key, value, limit)
+        for old in evicted:
+            sim.save_note(old, "")
+        sim.save_note(key, "")  # перенос ключа в конец (самый свежий)
+        res = sim.save_note(key, fitted) if fitted else {"saved": False, "key": key}
+        res["evicted"] = evicted
+        res["truncated"] = fitted != value
+        return res
 
     @reg.tool(
         "read_notes",
