@@ -18,9 +18,8 @@ htmlcov/
 build/
 dist/
 
-# LLM cache & local runs
+# LLM cache
 .llm_cache/
-runs/
 
 # AI agents & local agent metadata
 .claude/
