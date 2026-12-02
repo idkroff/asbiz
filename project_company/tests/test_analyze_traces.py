@@ -22,9 +22,9 @@ def test_read_scopes_and_retry_outcomes_stay_within_day():
     ]
     tools, statuses, metrics = Counter(), Counter(), Counter()
     for steps in days:
-        count_day({"steps": steps, "status": "committed"}, tools, statuses, metrics)
+        count_day({"steps": steps, "status": "committed"}, tools, statuses, metrics, v0_prompt=True)
     assert metrics == {"reads": 4, "repeated_reads": 1, "retry_true": 3,
-                       "retry_false": 1, "fixed": 1}
+                       "retry_false": 1, "fixed": 1, "prompt_reads": 4}
     assert tools["place_order"] == 4
     assert statuses == {"committed": 2}
 
@@ -35,11 +35,12 @@ def test_series_counts_each_episode_once(tmp_path):
     for i in range(1, 4):
         run = tmp_path / f"run_{i}"
         run.mkdir()
-        episode = {"net_profit": 50 * i, "weighted_tokens": 100 * i, "llm_calls": i}
+        episode = {"scenario_id": "sc", "agent_name": "v1", "net_profit": 50 * i,
+                   "weighted_tokens": 100 * i, "llm_calls": i}
         summary = {"profile": {"call_cost_rub": 120}, "episodes": [episode]}
         (run / "summary.json").write_text(json.dumps(summary))
         day = {"steps": [step("commit_day", {"result": {}})], "status": "committed"}
-        (run / "traces.jsonl").write_text(json.dumps({"days": [day]}) + "\n")
+        (run / "traces.jsonl").write_text(json.dumps({"scenario_id": "sc", "days": [day]}) + "\n")
 
     tools, statuses, metrics, report = analyze(tmp_path)
     assert tools == {"commit_day": 3}

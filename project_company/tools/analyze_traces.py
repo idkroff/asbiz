@@ -10,10 +10,11 @@ from pathlib import Path
 READ_TOOLS = {"get_state", "get_reports", "read_notes"}
 
 
-def count_day(day, tools, statuses, metrics):
+def count_day(day, tools, statuses, metrics, *, v0_prompt=False):
     statuses[day["status"]] += 1
     seen_reads = set()
     pending_retry = set()
+    initial_state = True
     for step in day["steps"]:
         name = step["tool"]
         tools[name] += 1
@@ -25,6 +26,10 @@ def count_day(day, tools, statuses, metrics):
             metrics["reads"] += 1
             metrics["repeated_reads"] += signature in seen_reads
             seen_reads.add(signature)
+            if v0_prompt and initial_state and "result" in obs:
+                metrics["prompt_reads"] += 1
+        elif "result" in obs:
+            initial_state = False
 
         # Каждой ошибке сопоставляем только следующую попытку того же
         # инструмента в этот день. Шаги auto:* имеют отдельные имена.
@@ -63,9 +68,11 @@ def analyze(directory):
         if not traces.exists() and all(ep["agent_name"] == "baseline" for ep in episodes):
             continue
         with traces.open(encoding="utf-8") as lines:
+            v0_ids = {ep["scenario_id"] for ep in episodes if ep["agent_name"].startswith("v0")}
             for line in lines:
-                for day in json.loads(line)["days"]:
-                    count_day(day, tools, statuses, metrics)
+                trace = json.loads(line)
+                for day in trace["days"]:
+                    count_day(day, tools, statuses, metrics, v0_prompt=trace["scenario_id"] in v0_ids)
     return tools, statuses, metrics, series
 
 
@@ -80,6 +87,9 @@ def print_report(tools, statuses, m, series):
           fraction(m["reads"], sum(tools.values())))
     print("Повторные чтения (тот же инструмент и аргументы в тот же день) / все чтения:",
           fraction(m["repeated_reads"], m["reads"]))
+    if "prompt_reads" in m:
+        print("Чтения данных из промпта v0 до первого успешного действия / все чтения:",
+              fraction(m["prompt_reads"], m["reads"]))
     print(f"Ошибки: retry=True {m['retry_true']}, retry=False {m['retry_false']}")
     print("Следующая попытка того же инструмента успешна / ошибки retry=True:",
           fraction(m["fixed"], m["retry_true"]))
